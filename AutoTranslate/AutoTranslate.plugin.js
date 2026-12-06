@@ -431,7 +431,9 @@ module.exports = class AutoTranslate {
       if (!Array.isArray(ret?.props?.children)) return;
       if (unwanted(msg, this.myId, this.settings.bots)) return;
       const kids = ret.props.children;
-      const i = kids.findIndex((c) => Array.isArray(c));
+      let i = kids.findIndex((c) => Array.isArray(c));
+      // Discord (late Nov 2026) wraps the parsed text in a component with a `parsed` prop.
+      if (i < 0) i = kids.findIndex((c) => c?.props && "parsed" in c.props);
       if (i < 0) return;
       const orig = kids[i];
       const extras = kids.filter((_, j) => j !== i);
