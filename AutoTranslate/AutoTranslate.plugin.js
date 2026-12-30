@@ -14,6 +14,9 @@ const h = React.createElement;
 
 const TYPES = new Set([0, 19, 20, 21, 23]);
 
+// Split prose from matching backtick runs. Leave an unfinished span intact.
+const CODE_PARTS_RE = /(`+)(?!`)[\s\S]*?(?:(?<!`)\1(?!`)|$)|[^`]+/g;
+
 const ASCII_RE = /^[\x20-\x7E]+$/;
 const SKIP_RE =
   /^(wdym|wym|wyd|wyll|wyp|omw|otw|omfg|uwu|owo|idgaf|dgaf|idek|ime|istg|iykyk|hmu|ama|til|kys|sus|soz|urw|ynk|zoomer|gigachad|nepo|eta|vid|hru|ezpz|lmaoo|lmaooo|sussy|sumthn|ggez|lul|lulw|imk|iono|icymi|og|smol|ngmi|copium|hopium|mald|wojak|omegalul|monkaw|kekw|rekt|fanum|wonk|bussin|sadge|baes|imba|defo|presh|yote|yike|finna|wat|probly|okies|okayy|ahaha|yaas|mwah|kbai|kbye|wildin|simpin|grindin|daammn|ymd|brainrot|lol|lmao|rofl|smh|ngl|tbh|btw|fyi|pog|bruh)[!?.,]*$/i;
@@ -31,16 +34,16 @@ const MARK_L = "[ZZZATMK";
 const MARK_R = "]";
 const MARK_RE = /[\[【［]?\s*Z+ATMK(\d+)\s*[\]】］]?/gi;
 
-function mask(text, offset = 0) {
+function mask(text, offset = 0, own = false) {
   const tokens = [];
-  return {
-    masked: text.replace(
-      NOISE_RE,
-      (m) => MARK_L + (tokens.push(m) - 1 + offset) + MARK_R,
-    ),
-    tokens,
-    offset,
-  };
+  const token = (m) => MARK_L + (tokens.push(m) - 1 + offset) + MARK_R;
+  // Protect backtick runs (including double backticks) before masking URLs.
+  const masked = own
+    ? text.replace(CODE_PARTS_RE, (part, code) =>
+        code ? token(part) : part.replace(NOISE_RE, token),
+      )
+    : text.replace(NOISE_RE, token);
+  return { masked, tokens, offset };
 }
 
 function unmask(text, tokens, offset = 0) {
@@ -109,7 +112,7 @@ function cap(map, key, value, limit) {
 
 const unwanted = (msg, myId, bots) =>
   !TYPES.has(msg.type ?? 0) ||
-  msg.author?.id === myId ||
+  (msg.author?.id === myId && msg.state != null && msg.state !== "SENT") ||
   (msg.author?.bot && !bots) ||
   !!(msg.webhookId && !msg.applicationId);
 
@@ -144,7 +147,8 @@ function Translated({ msg, original, extras, plugin }) {
     return () => plugin.unwatch(node);
   }, [msg]);
   const t = plugin.cache.get(id);
-  const ready = t && t.raw === (msg.content || "");
+  const enabled = msg.author?.id !== plugin.myId || plugin.settings.own;
+  const ready = plugin.active && enabled && t && t.raw === (msg.content || "");
   const content = ready ? plugin.render(t, extras) : [original, ...extras];
   return h("span", { ref, style: { display: "contents" } }, content);
 }
@@ -183,6 +187,9 @@ const CSS = `
       .at-close:hover {
         opacity: 1;
       }
+      .bd-addon-settings-host:has(.bd-addon-settings .at-panel) { margin-block: 12px; }
+      .bd-addon-settings:has(.at-panel) { gap: 12px; padding-bottom: 0; }
+      .at-panel > .bd-setting-item { margin-bottom: 12px; }
       .at-panel :is(.bd-setting-note:empty, .bd-setting-divider) { display: none; }
       .at-card {
         background: var(--background-mod-muted);
@@ -196,7 +203,7 @@ const CSS = `
         justify-content: space-between;
         align-items: center;
       }
-      .at-label { display: flex; align-items: center; gap: 8px; }
+      .at-label { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; }
       .at-body { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
       .at-add { display: inline-flex; }
       .at-add .bd-select {
@@ -263,6 +270,12 @@ const CSS = `
         transition: transform 0.2s;
       }
       .at-arrow.at-open { transform: rotate(90deg); }
+      @media (max-height: 800px) {
+        .at-panel > .bd-setting-item { margin-bottom: 8px; }
+        .at-panel .at-card { padding: 10px 12px; margin-top: 8px; }
+        .at-panel .at-body, .at-panel .at-adv { margin-top: 8px; }
+        .at-panel .at-adv-head { padding: 8px 12px; }
+      }
       .at-srv-list {
         max-height: clamp(140px, 60vh - 430px, 280px);
         overflow-y: auto;
@@ -308,6 +321,7 @@ module.exports = class AutoTranslate {
       invert: saved?.invert || false,
       targetLang: saved?.targetLang || null,
       dms: saved?.dms ?? false,
+      own: saved?.own ?? false,
       bots: saved?.bots ?? false,
       disabledGuilds: saved?.disabledGuilds || [],
       seen: saved?.seen ?? false,
@@ -405,6 +419,7 @@ module.exports = class AutoTranslate {
     this.api.Patcher.unpatchAll();
     this.api.DOM.removeStyle();
     this.reset();
+    for (const id of this.subs.keys()) this.notify(id);
     this.subs.clear();
     this.refreshPanel = null;
   }
@@ -427,6 +442,8 @@ module.exports = class AutoTranslate {
     this.api.Patcher.after(MessageContent, "type", (_, [props], ret) => {
       const msg = props?.message;
       if (!msg?.id) return;
+      this.myId ??= this.UserStore.getCurrentUser()?.id;
+      if (!this.myId) return;
       if (props.className?.includes("repliedTextContent")) return;
       if (!Array.isArray(ret?.props?.children)) return;
       if (unwanted(msg, this.myId, this.settings.bots)) return;
@@ -440,9 +457,8 @@ module.exports = class AutoTranslate {
       ret.props.children = [
         h(
           BdApi.Components.ErrorBoundary,
-          { name: "AutoTranslate", fallback: orig },
+          { key: "at-content", name: "AutoTranslate", fallback: orig },
           h(Translated, {
-            key: "at-content",
             msg,
             original: orig,
             extras,
@@ -456,6 +472,12 @@ module.exports = class AutoTranslate {
   consider(msg) {
     if (!this.visible?.has(msg.id)) return;
     const id = msg.id;
+    const own = !!this.myId && msg.author?.id === this.myId;
+    if (
+      own &&
+      (!this.settings.own || (msg.state != null && msg.state !== "SENT"))
+    )
+      return;
     const raw = msg.content || "";
     const channel_id = msg.channel_id;
     const translation = this.cache.get(id);
@@ -465,10 +487,12 @@ module.exports = class AutoTranslate {
     if (skipEntry && skipEntry.raw === raw) return;
     if (this.pending.has(id)) return;
 
-    const stripped = raw.replace(NOISE_RE, "").trim();
+    const stripped = own
+      ? mask(raw, 0, true).masked.replace(MARK_RE, "").trim()
+      : raw.replace(NOISE_RE, "").trim();
 
     if (translation) {
-      if (stripped === translation.stripped) {
+      if (!own && stripped === translation.stripped) {
         translation.raw = raw;
         translation.parsed = null;
         return true;
@@ -491,7 +515,7 @@ module.exports = class AutoTranslate {
     }
 
     this.pending.add(id);
-    this.enqueue(id, stripped, raw, channel_id);
+    this.enqueue(id, stripped, raw, channel_id, own);
   }
 
   watch(node, msg) {
@@ -594,8 +618,8 @@ module.exports = class AutoTranslate {
     );
   }
 
-  enqueue(msgId, stripped, raw, channel_id) {
-    this.queue.push({ msgId, stripped, raw, channel_id });
+  enqueue(msgId, stripped, raw, channel_id, own) {
+    this.queue.push({ msgId, stripped, raw, channel_id, own });
     if (this.paused || this.busy || this.drainTimer) return;
     this.drainTimer = setTimeout(() => {
       this.drainTimer = null;
@@ -644,14 +668,17 @@ module.exports = class AutoTranslate {
     const firstIdx = new Map();
     const unique = [];
     for (const item of batch) {
-      if (firstIdx.has(item.raw)) continue;
+      if (firstIdx.has(item.raw)) {
+        if (item.own) unique[firstIdx.get(item.raw)] = item;
+        continue;
+      }
       firstIdx.set(item.raw, unique.length);
       unique.push(item);
     }
 
     let offset = 0;
     const masks = unique.map((b) => {
-      const r = mask(b.raw, offset);
+      const r = mask(b.raw, offset, b.own);
       offset += r.tokens.length;
       return r;
     });
@@ -661,6 +688,13 @@ module.exports = class AutoTranslate {
     );
     if (!this.active || target !== this.targetLang) return;
 
+    if (!this.settings.own) {
+      batch = batch.filter((item) => {
+        if (!item.own) return true;
+        this.pending.delete(item.msgId);
+        return false;
+      });
+    }
     if (result?.rateLimited) {
       this.tripPause(Number(result.retryAfter));
       this.queue.unshift(...batch);
@@ -668,26 +702,28 @@ module.exports = class AutoTranslate {
     }
 
     if (!result) {
-      for (const { msgId, stripped, raw, channel_id } of batch) {
+      for (const { msgId, stripped, raw, channel_id, own } of batch) {
         this.pending.delete(msgId);
-        this.retry(msgId, stripped, raw, channel_id);
+        this.retry(msgId, stripped, raw, channel_id, own);
       }
       return;
     }
 
     this.backoff = 0;
     this.prepLang();
-    for (const { msgId, stripped, raw, channel_id } of batch) {
+    for (const { msgId, stripped, raw, channel_id, own } of batch) {
       const idx = firstIdx.get(raw);
       const r = result.results[idx];
       this.pending.delete(msgId);
 
       if (!r?.text) {
-        this.retry(msgId, stripped, raw, channel_id);
+        this.retry(msgId, stripped, raw, channel_id, own);
         continue;
       }
       const text = unmask(r.text, masks[idx].tokens, masks[idx].offset);
-      if (this.blocked(r.src) || shouldSkip(raw, text)) {
+      const missingToken =
+        own && masks[idx].tokens.some((token) => !text.includes(token));
+      if (missingToken || this.blocked(r.src) || shouldSkip(raw, text)) {
         cap(
           this.skipped,
           msgId,
@@ -825,7 +861,7 @@ module.exports = class AutoTranslate {
     };
   }
 
-  retry(msgId, stripped, raw, channel_id) {
+  retry(msgId, stripped, raw, channel_id, own) {
     const count = (this.retries.get(msgId) || 0) + 1;
     if (count > 2) {
       this.retries.delete(msgId);
@@ -834,7 +870,7 @@ module.exports = class AutoTranslate {
     }
     cap(this.retries, msgId, count, 500);
     this.pending.add(msgId);
-    this.enqueue(msgId, stripped, raw, channel_id);
+    this.enqueue(msgId, stripped, raw, channel_id, own);
   }
 
   async prepLang() {
@@ -940,6 +976,16 @@ module.exports = class AutoTranslate {
   setDms(v) {
     this.mutate({ dms: v }, this.apply);
   }
+  setOwn(v) {
+    this.mutate({ own: v });
+    if (v) return;
+    this.queue = this.queue.filter((item) => {
+      if (!item.own) return true;
+      this.pending.delete(item.msgId);
+      this.retries.delete(item.msgId);
+      return false;
+    });
+  }
   setBots(v) {
     this.mutate({ bots: v }, this.apply);
   }
@@ -999,6 +1045,7 @@ module.exports = class AutoTranslate {
       const [invert, setInvState] = React.useState(self.settings.invert);
       const [target, setTargetState] = React.useState(self.settings.targetLang);
       const [dms, setDmsState] = React.useState(self.settings.dms);
+      const [own, setOwn] = React.useState(self.settings.own);
       const [bots, setBotsState] = React.useState(self.settings.bots);
       const [off, setOff] = React.useState(self.settings.disabledGuilds);
       const [serversOpen, setServersOpen] = React.useState(false);
@@ -1180,8 +1227,22 @@ module.exports = class AutoTranslate {
         ),
         h(
           BdApi.Components.SettingItem,
+          { name: "Translate my own messages", inline: true },
+          h(BdApi.Components.SwitchInput, {
+            value: own,
+            onChange: (v) => {
+              setOwn(v);
+              self.setOwn(v);
+            },
+          }),
+        ),
+        h(
+          BdApi.Components.SettingItem,
           { name: "Translate bot messages", inline: true },
-          h(BdApi.Components.SwitchInput, { value: bots, onChange: toggleBots }),
+          h(BdApi.Components.SwitchInput, {
+            value: bots,
+            onChange: toggleBots,
+          }),
         ),
         card,
         h(
