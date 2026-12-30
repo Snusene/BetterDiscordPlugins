@@ -14,6 +14,9 @@ const h = React.createElement;
 
 const TYPES = new Set([0, 19, 20, 21, 23]);
 
+// Split prose from matching backtick runs. Leave an unfinished span intact.
+const CODE_PARTS_RE = /(`+)(?!`)[\s\S]*?(?:(?<!`)\1(?!`)|$)|[^`]+/g;
+
 const ASCII_RE = /^[\x20-\x7E]+$/;
 const SKIP_RE =
   /^(wdym|wym|wyd|wyll|wyp|omw|otw|omfg|uwu|owo|idgaf|dgaf|idek|ime|istg|iykyk|hmu|ama|til|kys|sus|soz|urw|ynk|zoomer|gigachad|nepo|eta|vid|hru|ezpz|lmaoo|lmaooo|sussy|sumthn|ggez|lul|lulw|imk|iono|icymi|og|smol|ngmi|copium|hopium|mald|wojak|omegalul|monkaw|kekw|rekt|fanum|wonk|bussin|sadge|baes|imba|defo|presh|yote|yike|finna|wat|probly|okies|okayy|ahaha|yaas|mwah|kbai|kbye|wildin|simpin|grindin|daammn|ymd|brainrot|lol|lmao|rofl|smh|ngl|tbh|btw|fyi|pog|bruh)[!?.,]*$/i;
@@ -141,12 +144,109 @@ function Translated({ msg, original, extras, plugin }) {
     const node = ref.current?.closest('[id^="chat-messages-"]');
     if (!node) return;
     plugin.watch(node, msg);
-    return () => plugin.unwatch(node);
+    return () => plugin.unwatch(node, msg);
   }, [msg]);
   const t = plugin.cache.get(id);
   const ready = t && t.raw === (msg.content || "");
   const content = ready ? plugin.render(t, extras) : [original, ...extras];
   return h("span", { ref, style: { display: "contents" } }, content);
+}
+
+// Discord's renderer takes rawTitle/rawDescription and rawName/rawValue.
+// Only visit display text. Keep code out of the translation request entirely.
+function mapEmbed(embed, translate) {
+  const copy = (obj, keys) => {
+    const result = { ...obj };
+    for (const key of keys) {
+      if (typeof obj[key] !== "string") continue;
+      result[key] = obj[key].replace(CODE_PARTS_RE, (part, code) =>
+        code ? part : part.replace(/\S(?:[\s\S]*\S)?/, translate),
+      );
+    }
+    return result;
+  };
+  const next = copy(embed, [
+    "rawTitle",
+    "rawDescription",
+    "title",
+    "description",
+  ]);
+  if (embed.author) next.author = copy(embed.author, ["name"]);
+  if (embed.footer) next.footer = copy(embed.footer, ["text"]);
+  if (Array.isArray(embed.fields))
+    next.fields = embed.fields.map((f) =>
+      copy(f, ["rawName", "rawValue", "name", "value"]),
+    );
+  return next;
+}
+
+function TranslatedEmbed({ plugin, msg, index, original, element }) {
+  const ref = React.useRef(null);
+  const [hover, setHover] = React.useState(false);
+  const embed = element.props.embed;
+  const parts = React.useMemo(() => {
+    const items = [];
+    const key = `embed:${msg.id}:${index}:${msg.editedTimestamp?.valueOf() ?? 0}`;
+    mapEmbed(embed, (content) => {
+      items.push({
+        id: `${key}:${items.length}`,
+        content,
+        channel_id: msg.channel_id,
+      });
+      return content;
+    });
+    return items;
+  }, [embed, msg, index]);
+  const subscribe = React.useCallback(
+    (cb) => {
+      const off = parts.map((p) => plugin.sub(p.id, cb, p));
+      return () => off.forEach((fn) => fn());
+    },
+    [parts],
+  );
+  React.useSyncExternalStore(subscribe, () =>
+    parts.reduce((n, p) => n + (plugin.subs.get(p.id)?.v ?? 0), 0),
+  );
+  const enabled = plugin.active && plugin.embedsEnabled();
+  React.useEffect(() => {
+    const node = ref.current?.closest('[id^="chat-messages-"]');
+    if (!node || !enabled || !parts.length) return;
+    const enter = () => setHover(true);
+    const leave = () => setHover(false);
+    setHover(node.matches(":hover"));
+    node.addEventListener("mouseenter", enter);
+    node.addEventListener("mouseleave", leave);
+    for (const p of parts) plugin.watch(node, p);
+    return () => {
+      node.removeEventListener("mouseenter", enter);
+      node.removeEventListener("mouseleave", leave);
+      for (const p of parts) plugin.unwatch(node, p);
+    };
+  }, [parts, enabled]);
+
+  if (!enabled || !parts.length) return original;
+  let child = original;
+  if (!hover) {
+    let i = 0,
+      changed = false;
+    const next = mapEmbed(embed, (raw) => {
+      const entry = plugin.cache.get(parts[i++].id);
+      if (!entry || entry.raw !== raw || entry.text.includes("`")) return raw;
+      // If the provider lost a mention or link, keep the original segment.
+      if (raw.match(NOISE_RE)?.some((token) => !entry.text.includes(token)))
+        return raw;
+      changed = true;
+      return entry.text;
+    });
+    if (changed) {
+      const translated = React.cloneElement(element, { embed: next });
+      child =
+        element === original
+          ? translated
+          : React.cloneElement(original, {}, translated);
+    }
+  }
+  return h(React.Fragment, null, h("span", { hidden: true, ref }), child);
 }
 
 const CSS = `
@@ -183,6 +283,9 @@ const CSS = `
       .at-close:hover {
         opacity: 1;
       }
+      .bd-addon-settings-host:has(.bd-addon-settings .at-panel) { margin-block: 12px; }
+      .bd-addon-settings:has(.at-panel) { gap: 12px; padding-bottom: 0; }
+      .at-panel > .bd-setting-item { margin-bottom: 12px; }
       .at-panel :is(.bd-setting-note:empty, .bd-setting-divider) { display: none; }
       .at-card {
         background: var(--background-mod-muted);
@@ -196,7 +299,7 @@ const CSS = `
         justify-content: space-between;
         align-items: center;
       }
-      .at-label { display: flex; align-items: center; gap: 8px; }
+      .at-label { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; }
       .at-body { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
       .at-add { display: inline-flex; }
       .at-add .bd-select {
@@ -263,6 +366,12 @@ const CSS = `
         transition: transform 0.2s;
       }
       .at-arrow.at-open { transform: rotate(90deg); }
+      @media (max-height: 800px) {
+        .at-panel > .bd-setting-item { margin-bottom: 8px; }
+        .at-panel .at-card { padding: 10px 12px; margin-top: 8px; }
+        .at-panel .at-body, .at-panel .at-adv { margin-top: 8px; }
+        .at-panel .at-adv-head { padding: 8px 12px; }
+      }
       .at-srv-list {
         max-height: clamp(140px, 60vh - 430px, 280px);
         overflow-y: auto;
@@ -309,6 +418,7 @@ module.exports = class AutoTranslate {
       targetLang: saved?.targetLang || null,
       dms: saved?.dms ?? false,
       bots: saved?.bots ?? false,
+      botEmbeds: saved?.botEmbeds ?? false,
       disabledGuilds: saved?.disabledGuilds || [],
       seen: saved?.seen ?? false,
     };
@@ -328,12 +438,13 @@ module.exports = class AutoTranslate {
     this.observed = new WeakMap();
     this.observer = new IntersectionObserver((entries) => {
       for (const e of entries) {
-        const msg = this.observed.get(e.target);
-        if (!msg) continue;
-        if (e.isIntersecting) {
-          this.visible.add(msg.id);
-          if (this.consider(msg)) this.notify(msg.id);
-        } else this.visible.delete(msg.id);
+        const row = this.observed.get(e.target);
+        if (!row) continue;
+        row.visible = e.isIntersecting;
+        for (const msg of row.items) {
+          if (row.visible) this.show(msg);
+          else this.visible.delete(msg.id);
+        }
       }
     });
     this.targetLang = this.resolve(this.settings.targetLang);
@@ -405,6 +516,7 @@ module.exports = class AutoTranslate {
     this.api.Patcher.unpatchAll();
     this.api.DOM.removeStyle();
     this.reset();
+    for (const id of this.subs.keys()) this.notify(id);
     this.subs.clear();
     this.refreshPanel = null;
   }
@@ -424,6 +536,56 @@ module.exports = class AutoTranslate {
     const { MessageContent, Parser } = this.modules;
     this.parser = Parser;
 
+    BdApi.Webpack.waitForModule(
+      (m) => typeof m?.prototype?.renderEmbeds === "function",
+      { searchExports: true, signal: this.wait.signal },
+    ).then((Accessories) => {
+      if (!this.active || !Accessories) return;
+      this.api.Patcher.after(
+        Accessories.prototype,
+        "renderEmbeds",
+        (ctx, [arg], ret) => {
+          const msg =
+            arg?.author && arg.id ? arg : (ctx?.props?.message ?? arg?.message);
+          if (!msg?.id || !msg.author?.bot || unwanted(msg, this.myId, true))
+            return;
+          const wrapped =
+            !Array.isArray(ret) && Array.isArray(ret?.props?.children);
+          const list = wrapped
+            ? ret.props.children
+            : Array.isArray(ret)
+              ? ret
+              : [ret];
+          let changed = false;
+          const children = list.map((original, index) => {
+            const element = original?.props?.embed
+              ? original
+              : original?.props?.children;
+            if (element?.props?.embed?.type !== "rich") return original;
+            changed = true;
+            return h(
+              BdApi.Components.ErrorBoundary,
+              {
+                key: original.key ?? index,
+                name: "AutoTranslate",
+                fallback: original,
+              },
+              h(TranslatedEmbed, {
+                plugin: this,
+                msg,
+                index,
+                original,
+                element,
+              }),
+            );
+          });
+          if (!changed) return;
+          if (wrapped) return React.cloneElement(ret, {}, children);
+          return Array.isArray(ret) ? children : children[0];
+        },
+      );
+    });
+
     this.api.Patcher.after(MessageContent, "type", (_, [props], ret) => {
       const msg = props?.message;
       if (!msg?.id) return;
@@ -440,9 +602,8 @@ module.exports = class AutoTranslate {
       ret.props.children = [
         h(
           BdApi.Components.ErrorBoundary,
-          { name: "AutoTranslate", fallback: orig },
+          { key: "at-content", name: "AutoTranslate", fallback: orig },
           h(Translated, {
-            key: "at-content",
             msg,
             original: orig,
             extras,
@@ -455,6 +616,7 @@ module.exports = class AutoTranslate {
 
   consider(msg) {
     if (!this.visible?.has(msg.id)) return;
+    if (msg.id.startsWith("embed:") && !this.embedsEnabled()) return;
     const id = msg.id;
     const raw = msg.content || "";
     const channel_id = msg.channel_id;
@@ -494,23 +656,41 @@ module.exports = class AutoTranslate {
     this.enqueue(id, stripped, raw, channel_id);
   }
 
-  watch(node, msg) {
-    if (!this.observer) return;
-    this.observed.set(node, msg);
-    this.observer.observe(node);
+  embedsEnabled() {
+    return this.settings.bots && this.settings.botEmbeds;
   }
 
-  unwatch(node) {
+  show(msg) {
+    this.visible.add(msg.id);
+    if (this.consider(msg)) this.notify(msg.id);
+  }
+
+  // A row may contain message text and several independent embed fields.
+  watch(node, msg) {
     if (!this.observer) return;
-    const msg = this.observed.get(node);
-    if (msg) this.visible.delete(msg.id);
+    let row = this.observed.get(node);
+    if (!row) {
+      row = { visible: false, items: new Set() };
+      this.observed.set(node, row);
+      this.observer.observe(node);
+    }
+    row.items.add(msg);
+    if (row.visible) this.show(msg);
+  }
+
+  unwatch(node, msg) {
+    const row = this.observed?.get(node);
+    if (!row?.items.delete(msg)) return;
+    this.visible.delete(msg.id);
+    if (row.items.size) return;
     this.observed.delete(node);
     this.observer.unobserve(node);
   }
 
-  sub(id, cb) {
+  sub(id, cb, part) {
     let s = this.subs.get(id);
     if (!s) this.subs.set(id, (s = { v: 0, cbs: new Set() }));
+    if (part) s.part = part;
     s.cbs.add(cb);
     return () => {
       s.cbs.delete(cb);
@@ -628,6 +808,10 @@ module.exports = class AutoTranslate {
     const target = this.targetLang;
 
     batch = batch.filter((item) => {
+      if (item.msgId.startsWith("embed:") && !this.embedsEnabled()) {
+        this.pending.delete(item.msgId);
+        return false;
+      }
       if (this.allowed(this.ChannelStore.getChannel(item.channel_id)))
         return true;
       this.pending.delete(item.msgId);
@@ -919,7 +1103,8 @@ module.exports = class AutoTranslate {
     const cid = this.SelectedChannelStore.getChannelId();
     if (!cid) return;
     for (const id of [...this.subs.keys()]) {
-      const m = this.MessageStore.getMessage(cid, id);
+      const m =
+        this.subs.get(id)?.part ?? this.MessageStore.getMessage(cid, id);
       if (m) this.consider(m);
       this.notify(id);
     }
@@ -942,6 +1127,9 @@ module.exports = class AutoTranslate {
   }
   setBots(v) {
     this.mutate({ bots: v }, this.apply);
+  }
+  setBotEmbeds(v) {
+    this.mutate({ botEmbeds: v });
   }
   setDisabledGuilds(list) {
     this.mutate({ disabledGuilds: list }, this.apply);
@@ -1000,6 +1188,7 @@ module.exports = class AutoTranslate {
       const [target, setTargetState] = React.useState(self.settings.targetLang);
       const [dms, setDmsState] = React.useState(self.settings.dms);
       const [bots, setBotsState] = React.useState(self.settings.bots);
+      const [embeds, setEmbeds] = React.useState(self.settings.botEmbeds);
       const [off, setOff] = React.useState(self.settings.disabledGuilds);
       const [serversOpen, setServersOpen] = React.useState(false);
       const [, force] = BdApi.Hooks.useForceUpdate();
@@ -1181,8 +1370,23 @@ module.exports = class AutoTranslate {
         h(
           BdApi.Components.SettingItem,
           { name: "Translate bot messages", inline: true },
-          h(BdApi.Components.SwitchInput, { value: bots, onChange: toggleBots }),
+          h(BdApi.Components.SwitchInput, {
+            value: bots,
+            onChange: toggleBots,
+          }),
         ),
+        bots &&
+          h(
+            BdApi.Components.SettingItem,
+            { name: "Translate bot embeds", inline: true },
+            h(BdApi.Components.SwitchInput, {
+              value: embeds,
+              onChange: (v) => {
+                setEmbeds(v);
+                self.setBotEmbeds(v);
+              },
+            }),
+          ),
         card,
         h(
           "div",
